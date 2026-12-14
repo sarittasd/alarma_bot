@@ -1,8 +1,9 @@
 import os
+import re
 import json
 import io
+import html
 import time
-import random
 import logging
 from PIL import Image, ImageDraw, ImageFont
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -24,62 +25,77 @@ TOKEN = os.environ.get("TOKEN", "")
 OWNER_ENV = os.environ.get("OWNER_ID", "")
 DATA_FILE = "datos_alarma.json"
 
-NIVELES = {
-    "verde": {
-        "nombre": "LUZ VERDE",
-        "emoji": "🟢",
-        "color_rgb": (34, 197, 94),
-        "bg_rgb": (10, 35, 22),
-        "titulo": "PRIMERA TENTACIÓN DETECTADA",
-        "texto": "🟢 <b>¡SUENA LA ALARMA! SE ENCIENDE LA LUZ VERDE</b> 🟢\n\nAlguien en las villas ha empezado a jugar con fuego: miradas cómplices, acercamientos y primeras chispas.\n\n<i>¿Quién estará cruzando la primera línea?</i> 👀🔥",
+# Filtros de moderación automática (contenido sexual, ventas y páginas X)
+REGEX_PAGINAS_X_LINKS = re.compile(
+    r"(pornhub|xvideos|xnxx|xhamster|redtube|youporn|brazzers|onlyfans|fansly|"
+    r"chaturbate|stripchat|camsoda|livejasmin|bongacams|myfreecams|erome|"
+    r"simpcity|coomer|t\.me/\+|t\.me/joinchat)",
+    re.IGNORECASE,
+)
+
+REGEX_CONTENIDO_SEXUAL = re.compile(
+    r"\b(porno|pornograf[ií]a|xxx+|sexting|nudes?|pack\s*de\s*fotos|packs?|"
+    r"follar|mamada|correrse|orgasmo|masturb\w*|polla|co[ñn]o|verga|pene|"
+    r"vagina|tetas|culo|puta|prostit\w*|scort|escort|webcam|camgirl|"
+    r"contenido\s*\+?18|nsfw)\b",
+    re.IGNORECASE,
+)
+
+REGEX_VENTAS = re.compile(
+    r"\b(vendo|se\s+vende|en\s+venta|compro|cat[aá]logo|bizum|paypal|"
+    r"transferencia|precios?\s+(al|por)\s+priv\w*|contenido\s+vip|"
+    r"suscripci[oó]n|gana\s+dinero|cripto|trading|promoci[oó]n\s+de\s+canal)\b",
+    re.IGNORECASE,
+)
+
+# Detección de intentos de hablar por privado sin autorización
+REGEX_PRIVADO_SIN_PERMISO = re.compile(
+    r"\b(al\s+priv(ado)?|por\s+priv(ado)?|en\s+priv(ado)?|abre\s+priv(ado)?|"
+    r"[aá]breme\s+priv(ado)?|escr[ií]beme\s+(al|por)\s+priv\w*|"
+    r"m[aá]ndame\s+(md|dm|priv\w*)|al\s+(md|dm)|por\s+(md|dm)|"
+    r"te\s+(escribo|hablo)\s+(al|por)\s+priv\w*|vamos\s+al\s+priv\w*|"
+    r"hablamos\s+(por|en)\s+priv\w*|p[aá]same\s+tu\s+n[uú]mero|"
+    r"te\s+doy\s+mi\s+n[uú]mero|mi\s+whatsapp|hablamos\s+fuera)\b",
+    re.IGNORECASE,
+)
+
+ALERTAS = {
+    "privado": {
+        "nombre": "INFRACCIÓN DE NORMATIVA",
+        "subtitulo": "COMUNICACIÓN PRIVADA NO AUTORIZADA",
+        "color_rgb": (220, 38, 38),
+        "bg_rgb": (32, 10, 12),
+        "texto": (
+            "🚨 <b>SISTEMA DE ALARMA — INFRACCIÓN DETECTADA</b>\n\n"
+            "Se ha registrado un incumplimiento de la normativa interna: "
+            "<b>intento o mantenimiento de contacto privado sin autorización de la dirección.</b>\n\n"
+            "El incidente ha quedado registrado y notificado a la propietaria del grupo."
+        ),
     },
-    "azul": {
-        "nombre": "LUZ AZUL",
-        "emoji": "🔵",
-        "color_rgb": (59, 130, 246),
-        "bg_rgb": (12, 24, 48),
-        "titulo": "SUBE LA TEMPERATURA",
-        "texto": "🔵 <b>¡SUENA LA ALARMA! SE ENCIENDE LA LUZ AZUL</b> 🔵\n\nLos juegos, los bailes pegados y las confidencias nocturnas acaban de disparar la sirena.\n\n<i>La lealtad empieza a tambalearse en La Isla...</i> 💃🕺",
+    "normas": {
+        "nombre": "ALERTA DE NORMATIVA",
+        "subtitulo": "INCUMPLIMIENTO DE REGLAS DE CONVIVENCIA",
+        "color_rgb": (234, 88, 12),
+        "bg_rgb": (36, 18, 8),
+        "texto": (
+            "⚠️ <b>SISTEMA DE ALARMA — AVISO DISCIPLINARIO</b>\n\n"
+            "Se ha detectado una conducta contraria a las normas establecidas en el grupo. "
+            "Consulten /rules para revisar la normativa vigente.\n\n"
+            "La dirección está supervisando la actividad."
+        ),
     },
-    "amarilla": {
-        "nombre": "LUZ AMARILLA",
-        "emoji": "🟡",
-        "color_rgb": (234, 179, 8),
-        "bg_rgb": (42, 34, 10),
-        "titulo": "LÍMITE REBASADO",
-        "texto": "🟡 <b>¡ATENCIÓN! SE ENCIENDE LA LUZ AMARILLA</b> 🟡\n\nAlguien acaba de cruzar un límite importante con su tentación. Hay imágenes que van a doler mucho en la próxima hoguera.\n\n<i>Todo queda grabado...</i> 🎥⚠️",
-    },
-    "naranja": {
-        "nombre": "LUZ NARANJA",
-        "emoji": "🟠",
-        "color_rgb": (249, 115, 22),
-        "bg_rgb": (46, 22, 10),
-        "titulo": "ALERTA MÁXIMA EN LA VILLA",
-        "texto": "🟠 <b>¡SALTA LA SIRENA! LUZ NARANJA ENCENDIDA</b> 🟠\n\nLa complicidad se ha ido de las manos. Un participante ha caído de lleno en la tentación.\n\n<i>Prepárense porque la hoguera va a arder...</i> 🔥💔",
-    },
-    "roja": {
-        "nombre": "LUZ ROJA",
-        "emoji": "🔴",
-        "color_rgb": (239, 68, 68),
-        "bg_rgb": (50, 10, 14),
-        "titulo": "LÍMITE MÁXIMO SUPERADO",
-        "texto": "🔴🚨 <b>¡EMERGENCIA EN LA ISLA! LUZ ROJA ACTIVADA</b> 🚨🔴\n\nSe ha superado el límite más grave de toda la edición. Nada volverá a ser igual tras lo que acaba de ocurrir.\n\n<i>Sandra ya tiene las imágenes listas...</i> 💥🔥",
-    },
-    "misterio": {
-        "nombre": "SIRENA MISTERIOSA",
-        "emoji": "🚨",
-        "color_rgb": (168, 85, 247),
-        "bg_rgb": (30, 12, 46),
-        "titulo": "LA LUZ DE LA TENTACIÓN",
-        "texto": "🚨 <b>¡SUENA LA ALARMA EN LA ISLA!</b> 🚨\n\nAlguien ha olvidado por completo que tiene pareja fuera... o dentro de la otra villa.\n\n<i>Miren a su alrededor, porque el culpable está entre ustedes.</i> 👀🍎",
+    "grave": {
+        "nombre": "ALERTA MÁXIMA — LUZ ROJA",
+        "subtitulo": "SANCIÓN GRAVE EN CURSO",
+        "color_rgb": (185, 28, 28),
+        "bg_rgb": (24, 6, 8),
+        "texto": (
+            "🔴 <b>SISTEMA DE ALARMA — ALERTA MÁXIMA ACTIVADA</b>\n\n"
+            "Se ha superado un límite grave establecido por la normativa de la edición. "
+            "Todas las acciones quedan registradas para su resolución inmediata."
+        ),
     },
 }
-
-PALABRAS_TENTACION = [
-    "beso", "besar", "besando", "dormir juntos", "cama", "infiel",
-    "me gustas", "tentación", "tentacion", "secreto", "soltero",
-    "soltera", "cita privada", "guapo", "guapa", "enamor", "celos"
-]
 
 
 def cargar_datos():
@@ -91,12 +107,15 @@ def cargar_datos():
             pass
     return {
         "owner_id": int(OWNER_ENV) if OWNER_ENV.isdigit() else None,
-        "admins": [],
         "group_id": None,
         "group_title": "Sin vincular",
-        "auto_mode": False,
-        "last_auto": 0,
-        "historial": {"verde": 0, "azul": 0, "amarilla": 0, "naranja": 0, "roja": 0, "misterio": 0},
+        "alarma_encendida": True,
+        "rules_text": "📋 <b>NORMATIVA OFICIAL</b>\n\n1. Prohibido hablar por privado sin autorización expresa.\n2. Obligatorio mantener foto de perfil y presentarse al ingresar.\n3. Prohibido el spam, ventas, enlaces externos o contenido sexual.\n4. Respeto absoluto a la dirección y a los participantes.",
+        "rules_photo": None,
+        "permisos_privado": [],
+        "esperando_rules": False,
+        "cooldowns": {},
+        "stats": {"alertas_emitidas": 0, "mensajes_borrados": 0},
     }
 
 
@@ -105,13 +124,12 @@ def guardar_datos(datos):
         json.dump(datos, f, ensure_ascii=False, indent=2)
 
 
-def es_autorizado(user_id, datos):
-    if datos["owner_id"] is None:
-        return True
-    return user_id == datos["owner_id"] or user_id in datos.get("admins", [])
+def es_propietaria(user_id: int, datos: dict) -> bool:
+    owner_id = datos.get("owner_id")
+    return owner_id is not None and user_id == owner_id
 
 
-def cargar_fuente(tamano):
+def cargar_fuente(tamano: int):
     rutas = [
         "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -125,34 +143,35 @@ def cargar_fuente(tamano):
         return ImageFont.load_default()
 
 
-def generar_tarjeta_alarma(nivel_key):
-    info = NIVELES[nivel_key]
-    w, h = 900, 520
+def generar_tarjeta_seria(tipo_key: str) -> io.BytesIO:
+    info = ALERTAS[tipo_key]
+    w, h = 920, 480
     img = Image.new("RGB", (w, h), info["bg_rgb"])
     draw = ImageDraw.Draw(img)
 
     c_main = info["color_rgb"]
-    # Marco exterior brillante
-    draw.rectangle([18, 18, w - 18, h - 18], outline=c_main, width=6)
-    draw.rectangle([30, 30, w - 30, h - 30], outline=(220, 220, 220), width=2)
+    draw.rectangle([16, 16, w - 16, h - 16], outline=c_main, width=6)
+    draw.rectangle([28, 28, w - 28, h - 28], outline=(180, 180, 185), width=2)
 
-    # Halo y foco central de la sirena
-    cx, cy = w // 2, 185
-    for radio, factor in [(135, 0.22), (105, 0.40), (78, 0.65), (54, 1.0)]:
-        col = tuple(min(255, int(v * factor + info["bg_rgb"][i] * (1 - factor))) for i, v in enumerate(c_main))
+    cx, cy = w // 2, 165
+    for radio, factor in [(115, 0.20), (88, 0.42), (62, 0.70), (42, 1.0)]:
+        col = tuple(
+            min(255, int(v * factor + info["bg_rgb"][i] * (1 - factor)))
+            for i, v in enumerate(c_main)
+        )
         draw.ellipse([cx - radio, cy - radio, cx + radio, cy + radio], fill=col)
 
-    # Base de la sirena
-    draw.rounded_rectangle([cx - 62, cy + 45, cx + 62, cy + 75], radius=10, fill=(30, 30, 35), outline=(200, 200, 200), width=2)
+    draw.rectangle([cx - 56, cy + 36, cx + 56, cy + 62], fill=(24, 24, 28), outline=(190, 190, 195), width=2)
 
-    f_sub = cargar_fuente(24)
-    f_big = cargar_fuente(46)
-    f_tag = cargar_fuente(22)
+    f_top = cargar_fuente(22)
+    f_big = cargar_fuente(40)
+    f_sub = cargar_fuente(23)
+    f_foot = cargar_fuente(19)
 
-    draw.text((cx, 62), "LA ISLA DE LAS TENTACIONES", fill=(235, 235, 235), font=f_sub, anchor="mm")
-    draw.text((cx, 325), info["nombre"], fill=c_main, font=f_big, anchor="mm")
-    draw.text((cx, 385), info["titulo"], fill=(255, 255, 255), font=f_sub, anchor="mm")
-    draw.text((cx, 455), "TODO QUEDA GRABADO  •  LA ALARMA HA SONADO", fill=(190, 190, 190), font=f_tag, anchor="mm")
+    draw.text((cx, 56), "SISTEMA DE VIGILANCIA Y CONTROL", fill=(210, 210, 215), font=f_top, anchor="mm")
+    draw.text((cx, 295), info["nombre"], fill=c_main, font=f_big, anchor="mm")
+    draw.text((cx, 350), info["subtitulo"], fill=(245, 245, 245), font=f_sub, anchor="mm")
+    draw.text((cx, 422), "DIRECCIÓN DEL GRUPO  •  REGISTRO OFICIAL DE INCIDENCIAS", fill=(165, 165, 170), font=f_foot, anchor="mm")
 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=92)
@@ -160,37 +179,31 @@ def generar_tarjeta_alarma(nivel_key):
     return buf
 
 
-def menu_principal(datos):
-    estado_auto = "ON 🟢" if datos.get("auto_mode") else "OFF 🔴"
+def panel_propietaria(datos: dict) -> InlineKeyboardMarkup:
+    encendida = datos.get("alarma_encendida", True)
+    btn_estado = (
+        InlineKeyboardButton("⚫ Apagar Alarma", callback_data="cmd_apagar")
+        if encendida
+        else InlineKeyboardButton("🔴 Encender Alarma", callback_data="cmd_encender")
+    )
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🟢 Luz Verde", callback_data="sonar_verde"),
-            InlineKeyboardButton("🔵 Luz Azul", callback_data="sonar_azul"),
-        ],
-        [
-            InlineKeyboardButton("🟡 Luz Amarilla", callback_data="sonar_amarilla"),
-            InlineKeyboardButton("🟠 Luz Naranja", callback_data="sonar_naranja"),
-        ],
-        [
-            InlineKeyboardButton("🔴 Luz Roja", callback_data="sonar_roja"),
-            InlineKeyboardButton("🚨 Misteriosa", callback_data="sonar_misterio"),
-        ],
-        [
-            InlineKeyboardButton(f"🤖 Modo Auto: {estado_auto}", callback_data="toggle_auto"),
-            InlineKeyboardButton("📊 Historial", callback_data="ver_historial"),
-        ],
+        [btn_estado],
+        [InlineKeyboardButton("🚨 Alarma: Privado sin permiso", callback_data="sonar_privado")],
+        [InlineKeyboardButton("⚠️ Alarma: Incumplimiento normas", callback_data="sonar_normas")],
+        [InlineKeyboardButton("🔴 Alarma: Infracción Grave", callback_data="sonar_grave")],
+        [InlineKeyboardButton("📋 Configurar /rules (Texto o Foto)", callback_data="cfg_rules")],
+        [InlineKeyboardButton("📊 Registro de Seguridad", callback_data="ver_stats")],
     ])
 
 
-async def enviar_alarma_al_grupo(context: ContextTypes.DEFAULT_TYPE, datos: dict, nivel_key: str, chat_fallback: int):
-    destino = datos.get("group_id") or chat_fallback
-    info = NIVELES[nivel_key]
-    datos["historial"][nivel_key] = datos["historial"].get(nivel_key, 0) + 1
+async def disparar_alarma(context: ContextTypes.DEFAULT_TYPE, datos: dict, tipo_key: str, chat_id: int):
+    info = ALERTAS[tipo_key]
+    datos["stats"]["alertas_emitidas"] = datos["stats"].get("alertas_emitidas", 0) + 1
     guardar_datos(datos)
 
-    imagen = generar_tarjeta_alarma(nivel_key)
+    imagen = generar_tarjeta_seria(tipo_key)
     await context.bot.send_photo(
-        chat_id=destino,
+        chat_id=chat_id,
         photo=imagen,
         caption=info["texto"],
         parse_mode="HTML",
@@ -202,105 +215,389 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
 
-    if datos["owner_id"] is None:
+    # Bloqueo estricto: solo la propietaria del grupo puede reclamar y usar el bot
+    if datos.get("owner_id") is None:
+        if chat.type in ("group", "supergroup"):
+            miembro = await context.bot.get_chat_member(chat.id, user.id)
+            if miembro.status != "creator":
+                return
         datos["owner_id"] = user.id
         guardar_datos(datos)
 
-    if not es_autorizado(user.id, datos):
+    if not es_propietaria(user.id, datos):
         return
 
-    # Si se ejecuta en un grupo, lo vincula automáticamente para poder activar alarmas en secreto desde el privado
     if chat.type in ("group", "supergroup"):
+        miembro = await context.bot.get_chat_member(chat.id, user.id)
+        if miembro.status != "creator":
+            return
         datos["group_id"] = chat.id
-        datos["group_title"] = chat.title or "Grupo de La Isla"
+        datos["group_title"] = chat.title or "Grupo Principal"
         guardar_datos(datos)
         try:
             await update.message.delete()
         except Exception:
             pass
+        estado_txt = "ACTIVADA 🔴" if datos.get("alarma_encendida", True) else "DESACTIVADA ⚫"
         await context.bot.send_message(
             chat_id=user.id,
             text=(
-                f"🚨 <b>Panel de La Luz de la Tentación</b>\n\n"
-                f"✅ Grupo vinculado: <b>{datos['group_title']}</b>\n"
-                f"Pulsa cualquier luz aquí en privado y sonará al instante en el grupo sin que nadie sepa quién la activó:"
+                f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
+                f"• Grupo vinculado: <b>{html.escape(datos['group_title'])}</b>\n"
+                f"• Estado de la alarma: <b>{estado_txt}</b>\n\n"
+                f"Control exclusivo de la propietaria:"
             ),
-            reply_markup=menu_principal(datos),
+            reply_markup=panel_propietaria(datos),
             parse_mode="HTML",
         )
         return
 
+    estado_txt = "ACTIVADA 🔴" if datos.get("alarma_encendida", True) else "DESACTIVADA ⚫"
     await update.message.reply_text(
-        f"🚨 <b>Panel de La Luz de la Tentación</b>\n\n"
-        f"🌴 Grupo destino: <b>{datos.get('group_title', 'Sin vincular')}</b>\n"
-        f"<i>(Si aún dice Sin vincular, escribe /start una vez dentro del grupo)</i>\n\n"
-        f"Elige qué luz quieres hacer sonar:",
-        reply_markup=menu_principal(datos),
+        f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
+        f"• Grupo vinculado: <b>{html.escape(datos.get('group_title', 'Sin vincular'))}</b>\n"
+        f"• Estado de la alarma: <b>{estado_txt}</b>\n\n"
+        f"<i>Comandos disponibles: /encender, /apagar, /setrules, /rules, /permiso, /quitarpermiso</i>",
+        reply_markup=panel_propietaria(datos),
         parse_mode="HTML",
     )
+
+
+async def cmd_encender(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if not es_propietaria(user.id, datos):
+        return
+
+    datos["alarma_encendida"] = True
+    if chat.type in ("group", "supergroup"):
+        datos["group_id"] = chat.id
+        datos["group_title"] = chat.title or datos.get("group_title", "Grupo Principal")
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+    guardar_datos(datos)
+
+    destino = datos.get("group_id") or chat.id
+    await context.bot.send_message(
+        chat_id=destino,
+        text="🔴 <b>SISTEMA DE ALARMA ACTIVADO</b>\n\nLa vigilancia de normativa y detección de infracciones está operativa.",
+        parse_mode="HTML",
+    )
+    if chat.type == "private" and datos.get("group_id"):
+        await update.message.reply_text("🔴 Alarma encendida correctamente en el grupo.")
+
+
+async def cmd_apagar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if not es_propietaria(user.id, datos):
+        return
+
+    datos["alarma_encendida"] = False
+    if chat.type in ("group", "supergroup"):
+        datos["group_id"] = chat.id
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+    guardar_datos(datos)
+
+    destino = datos.get("group_id") or chat.id
+    await context.bot.send_message(
+        chat_id=destino,
+        text="⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas por infracción han quedado desactivadas por orden de la dirección.",
+        parse_mode="HTML",
+    )
+    if chat.type == "private" and datos.get("group_id"):
+        await update.message.reply_text("⚫ Alarma apagada correctamente en el grupo.")
+
+
+async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    foto = datos.get("rules_photo")
+    texto = datos.get("rules_text") or ""
+
+    if foto:
+        await update.message.reply_photo(
+            photo=foto,
+            caption=texto if texto else None,
+            parse_mode="HTML" if texto else None,
+        )
+    elif texto:
+        await update.message.reply_text(texto, parse_mode="HTML")
+    else:
+        await update.message.reply_text("📋 La normativa aún no ha sido establecida por la dirección.")
+
+
+async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    user = update.effective_user
+    msg = update.message
+
+    if not es_propietaria(user.id, datos):
+        return
+
+    # Caso 1: La propietaria envía una foto con el comando /setrules en el pie de foto
+    if msg.photo:
+        raw = msg.caption or ""
+        texto_limpio = re.sub(r"^/setrules(@\w+)?\s*", "", raw, flags=re.IGNORECASE).strip()
+        datos["rules_photo"] = msg.photo[-1].file_id
+        datos["rules_text"] = texto_limpio
+        datos["esperando_rules"] = False
+        guardar_datos(datos)
+        await msg.reply_text("✅ Normativa actualizada con foto. Usa /rules para comprobarla.")
+        return
+
+    # Caso 2: La propietaria responde a un mensaje con foto o texto usando /setrules
+    if msg.reply_to_message:
+        rep = msg.reply_to_message
+        extra = " ".join(context.args).strip() if context.args else ""
+        if rep.photo:
+            datos["rules_photo"] = rep.photo[-1].file_id
+            datos["rules_text"] = extra or rep.caption or ""
+            datos["esperando_rules"] = False
+            guardar_datos(datos)
+            await msg.reply_text("✅ Normativa actualizada con la imagen seleccionada. Usa /rules para comprobarla.")
+            return
+        elif rep.text:
+            datos["rules_photo"] = None
+            datos["rules_text"] = rep.text
+            datos["esperando_rules"] = False
+            guardar_datos(datos)
+            await msg.reply_text("✅ Normativa de texto actualizada. Usa /rules para comprobarla.")
+            return
+
+    # Caso 3: /setrules seguido directamente del texto
+    if context.args:
+        texto_nuevo = msg.text.partition(" ")[2].strip()
+        datos["rules_photo"] = None
+        datos["rules_text"] = texto_nuevo
+        datos["esperando_rules"] = False
+        guardar_datos(datos)
+        await msg.reply_text("✅ Normativa de texto guardada. Usa /rules para comprobarla.")
+        return
+
+    # Caso 4: Solo escribió /setrules -> activa modo espera para su siguiente mensaje
+    datos["esperando_rules"] = True
+    guardar_datos(datos)
+    await msg.reply_text(
+        "📋 Envía ahora el <b>texto</b> o la <b>foto</b> (con o sin texto) que deseas establecer como /rules:",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_permiso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    msg = update.message
+    if not es_propietaria(update.effective_user.id, datos):
+        return
+
+    if not msg.reply_to_message:
+        await msg.reply_text("Responde al mensaje del participante con /permiso para autorizarle hablar por privado sin que salte la alarma.")
+        return
+
+    objetivo = msg.reply_to_message.from_user
+    permisos = datos.setdefault("permisos_privado", [])
+    if objetivo.id not in permisos:
+        permisos.append(objetivo.id)
+        guardar_datos(datos)
+    await msg.reply_text(f"✅ Autorización temporal concedida a <b>{html.escape(objetivo.first_name)}</b>.", parse_mode="HTML")
+
+
+async def cmd_quitarpermiso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    msg = update.message
+    if not es_propietaria(update.effective_user.id, datos):
+        return
+
+    if not msg.reply_to_message:
+        await msg.reply_text("Responde al mensaje del participante con /quitarpermiso para retirar su autorización.")
+        return
+
+    objetivo = msg.reply_to_message.from_user
+    permisos = datos.setdefault("permisos_privado", [])
+    if objetivo.id in permisos:
+        permisos.remove(objetivo.id)
+        guardar_datos(datos)
+    await msg.reply_text(f"🔒 Autorización retirada a <b>{html.escape(objetivo.first_name)}</b>.", parse_mode="HTML")
 
 
 async def botones_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     datos = cargar_datos()
 
-    if not es_autorizado(query.from_user.id, datos):
-        await query.answer("Solo la propietaria puede activar la alarma.", show_alert=True)
+    if not es_propietaria(query.from_user.id, datos):
+        await query.answer("Acceso denegado. Solo la propietaria controla este sistema.", show_alert=True)
         return
 
     data = query.data
+    grupo = datos.get("group_id")
 
-    if data.startswith("sonar_"):
-        nivel = data.replace("sonar_", "")
-        if not datos.get("group_id") and query.message.chat.type == "private":
-            await query.answer("Primero escribe /start dentro del grupo para vincularlo.", show_alert=True)
-            return
-        await query.answer(f"¡Activando {NIVELES[nivel]['nombre']}!")
-        await enviar_alarma_al_grupo(context, datos, nivel, query.message.chat.id)
-
-    elif data == "toggle_auto":
-        datos["auto_mode"] = not datos.get("auto_mode", False)
+    if data in ("cmd_encender", "cmd_apagar"):
+        datos["alarma_encendida"] = data == "cmd_encender"
         guardar_datos(datos)
-        estado = "activado" if datos["auto_mode"] else "desactivado"
-        await query.answer(f"Modo automático {estado}.")
-        await query.edit_message_reply_markup(reply_markup=menu_principal(datos))
-
-    elif data == "ver_historial":
-        h = datos.get("historial", {})
-        resumen = (
-            f"📊 <b>Veces que ha sonado la alarma:</b>\n\n"
-            f"🟢 Luz Verde: <b>{h.get('verde', 0)}</b>\n"
-            f"🔵 Luz Azul: <b>{h.get('azul', 0)}</b>\n"
-            f"🟡 Luz Amarilla: <b>{h.get('amarilla', 0)}</b>\n"
-            f"🟠 Luz Naranja: <b>{h.get('naranja', 0)}</b>\n"
-            f"🔴 Luz Roja: <b>{h.get('roja', 0)}</b>\n"
-            f"🚨 Misteriosa: <b>{h.get('misterio', 0)}</b>"
+        estado_txt = "ACTIVADA 🔴" if datos["alarma_encendida"] else "DESACTIVADA ⚫"
+        await query.answer(f"Alarma {estado_txt}")
+        if grupo:
+            aviso = (
+                "🔴 <b>SISTEMA DE ALARMA ACTIVADO</b>\n\nLa vigilancia de normativa y detección de infracciones está operativa."
+                if datos["alarma_encendida"]
+                else "⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas han quedado desactivadas por orden de la dirección."
+            )
+            await context.bot.send_message(chat_id=grupo, text=aviso, parse_mode="HTML")
+        await query.edit_message_text(
+            f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
+            f"• Grupo vinculado: <b>{html.escape(datos.get('group_title', 'Sin vincular'))}</b>\n"
+            f"• Estado de la alarma: <b>{estado_txt}</b>",
+            reply_markup=panel_propietaria(datos),
+            parse_mode="HTML",
         )
+
+    elif data.startswith("sonar_"):
+        if not grupo:
+            await query.answer("Escribe /start dentro del grupo primero para vincularlo.", show_alert=True)
+            return
+        tipo = data.replace("sonar_", "")
+        await query.answer("Emitiendo alerta oficial en el grupo...")
+        await disparar_alarma(context, datos, tipo, grupo)
+
+    elif data == "cfg_rules":
+        datos["esperando_rules"] = True
+        guardar_datos(datos)
         await query.answer()
-        await query.message.reply_text(resumen, parse_mode="HTML")
+        await query.message.reply_text(
+            "📋 Envía ahora en este chat el <b>texto</b> o la <b>foto</b> (puedes incluir texto en la foto) que aparecerá al usar /rules:",
+            parse_mode="HTML",
+        )
+
+    elif data == "ver_stats":
+        st = datos.get("stats", {})
+        await query.answer()
+        await query.message.reply_text(
+            f"📊 <b>Registro de Seguridad</b>\n\n"
+            f"• Alertas de infracción emitidas: <b>{st.get('alertas_emitidas', 0)}</b>\n"
+            f"• Mensajes prohibidos eliminados: <b>{st.get('mensajes_borrados', 0)}</b>\n"
+            f"• Usuarios con permiso de privado: <b>{len(datos.get('permisos_privado', []))}</b>",
+            parse_mode="HTML",
+        )
 
 
-async def vigilar_mensajes(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text:
+def contiene_contenido_prohibido(texto: str) -> str:
+    if not texto:
+        return ""
+    if REGEX_PAGINAS_X_LINKS.search(texto):
+        return "enlaces externos no autorizados o páginas para adultos"
+    if REGEX_CONTENIDO_SEXUAL.search(texto):
+        return "contenido sexual explícito"
+    if REGEX_VENTAS.search(texto):
+        return "actividad comercial o ventas no permitidas"
+    return ""
+
+
+async def procesar_mensaje_grupo(message, context: ContextTypes.DEFAULT_TYPE, datos: dict):
+    if not message or not message.from_user or message.from_user.is_bot:
         return
-    if update.effective_chat.type not in ("group", "supergroup"):
+
+    user = message.from_user
+    if es_propietaria(user.id, datos):
         return
 
+    contenido = f"{message.text or ''} {message.caption or ''}".strip()
+    if not contenido:
+        return
+
+    # 1. Moderación automática estricta (contenido sexual, ventas, páginas X)
+    motivo_borrado = contiene_contenido_prohibido(contenido)
+    if motivo_borrado:
+        try:
+            await message.delete()
+            datos["stats"]["mensajes_borrados"] = datos["stats"].get("mensajes_borrados", 0) + 1
+            guardar_datos(datos)
+            await context.bot.send_message(
+                chat_id=message.chat.id,
+                text=(
+                    f"🚫 <b>Mensaje eliminado por moderación automática</b>\n"
+                    f"Motivo: <i>{motivo_borrado}</i>. Consulta /rules."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logging.warning(f"No se pudo borrar mensaje prohibido: {e}")
+        return
+
+    # 2. Vigilancia de infracciones de normativa (solo si la alarma está encendida)
+    if not datos.get("alarma_encendida", True):
+        return
+
+    if user.id in datos.get("permisos_privado", []):
+        return
+
+    if REGEX_PRIVADO_SIN_PERMISO.search(contenido):
+        ahora = time.time()
+        ultimo = datos.get("cooldowns", {}).get(str(user.id), 0)
+        if ahora - ultimo < 30:
+            return
+        datos.setdefault("cooldowns", {})[str(user.id)] = ahora
+        datos["group_id"] = message.chat.id
+        await disparar_alarma(context, datos, "privado", message.chat.id)
+
+        # Enviar prueba privada exclusiva a la propietaria
+        owner_id = datos.get("owner_id")
+        if owner_id:
+            alias = f"@{user.username}" if user.username else f"ID: {user.id}"
+            await context.bot.send_message(
+                chat_id=owner_id,
+                text=(
+                    f"🔎 <b>Reporte de Infracción (Solo Dirección)</b>\n\n"
+                    f"• Participante: <b>{html.escape(user.first_name)}</b> ({html.escape(alias)})\n"
+                    f"• Motivo: Intento de comunicación privada sin permiso\n"
+                    f"• Mensaje detectado: <i>«{html.escape(contenido[:300])}»</i>"
+                ),
+                parse_mode="HTML",
+            )
+
+
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    if not datos.get("auto_mode"):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if not msg or not user:
         return
 
-    # Cooldown de 30 minutos para no saturar el chat
-    ahora = time.time()
-    if ahora - datos.get("last_auto", 0) < 1800:
-        return
+    # Si la propietaria estaba configurando /rules en privado
+    if chat.type == "private" and es_propietaria(user.id, datos) and datos.get("esperando_rules"):
+        if msg.photo:
+            datos["rules_photo"] = msg.photo[-1].file_id
+            datos["rules_text"] = msg.caption or ""
+            datos["esperando_rules"] = False
+            guardar_datos(datos)
+            await msg.reply_text("✅ Normativa actualizada con foto. Ya puedes probar /rules en el grupo.")
+            return
+        elif msg.text and not msg.text.startswith("/"):
+            datos["rules_photo"] = None
+            datos["rules_text"] = msg.text
+            datos["esperando_rules"] = False
+            guardar_datos(datos)
+            await msg.reply_text("✅ Normativa actualizada con texto. Ya puedes probar /rules en el grupo.")
+            return
 
-    texto = update.message.text.lower()
-    if any(p in texto for p in PALABRAS_TENTACION):
-        datos["group_id"] = update.effective_chat.id
-        datos["last_auto"] = ahora
-        nivel_auto = random.choice(["verde", "azul", "amarilla", "misterio"])
-        await enviar_alarma_al_grupo(context, datos, nivel_auto, update.effective_chat.id)
+    if chat.type in ("group", "supergroup"):
+        await procesar_mensaje_grupo(msg, context, datos)
+
+
+async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    msg = update.edited_message
+    if msg and msg.chat.type in ("group", "supergroup"):
+        await procesar_mensaje_grupo(msg, context, datos)
 
 
 def main():
@@ -308,8 +605,15 @@ def main():
         raise ValueError("Falta la variable de entorno TOKEN")
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("encender", cmd_encender))
+    app.add_handler(CommandHandler("apagar", cmd_apagar))
+    app.add_handler(CommandHandler("rules", cmd_rules))
+    app.add_handler(CommandHandler("setrules", cmd_setrules))
+    app.add_handler(CommandHandler("permiso", cmd_permiso))
+    app.add_handler(CommandHandler("quitarpermiso", cmd_quitarpermiso))
     app.add_handler(CallbackQueryHandler(botones_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, vigilar_mensajes))
+    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.CAPTION) & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, on_edited_message))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
