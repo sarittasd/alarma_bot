@@ -22,7 +22,6 @@ logging.basicConfig(
 )
 
 TOKEN = os.environ.get("TOKEN", "")
-OWNER_ENV = os.environ.get("OWNER_ID", "")
 DATA_FILE = "datos_alarma.json"
 
 # Filtros de moderación automática (contenido sexual, ventas y páginas X)
@@ -106,11 +105,17 @@ def cargar_datos():
         except Exception:
             pass
     return {
-        "owner_id": int(OWNER_ENV) if OWNER_ENV.isdigit() else None,
+        "owner_id": None,
         "group_id": None,
         "group_title": "Sin vincular",
         "alarma_encendida": True,
-        "rules_text": "📋 <b>NORMATIVA OFICIAL</b>\n\n1. Prohibido hablar por privado sin autorización expresa.\n2. Obligatorio mantener foto de perfil y presentarse al ingresar.\n3. Prohibido el spam, ventas, enlaces externos o contenido sexual.\n4. Respeto absoluto a la dirección y a los participantes.",
+        "rules_text": (
+            "📋 <b>NORMATIVA OFICIAL</b>\n\n"
+            "1. Prohibido hablar por privado sin autorización expresa.\n"
+            "2. Obligatorio mantener foto de perfil y presentarse al ingresar.\n"
+            "3. Prohibido el spam, ventas, enlaces externos o contenido sexual.\n"
+            "4. Respeto absoluto a la dirección y a los participantes."
+        ),
         "rules_photo": None,
         "permisos_privado": [],
         "esperando_rules": False,
@@ -124,9 +129,51 @@ def guardar_datos(datos):
         json.dump(datos, f, ensure_ascii=False, indent=2)
 
 
-def es_propietaria(user_id: int, datos: dict) -> bool:
-    owner_id = datos.get("owner_id")
-    return owner_id is not None and user_id == owner_id
+async def obtener_id_creadora_grupo(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    try:
+        admins = await context.bot.get_chat_administrators(chat_id)
+        for admin in admins:
+            if admin.status == "creator":
+                return admin.user.id
+    except Exception as e:
+        logging.warning(f"No se pudo obtener la propietaria del grupo {chat_id}: {e}")
+    return None
+
+
+async def es_propietaria_grupo(
+    context: ContextTypes.DEFAULT_TYPE,
+    datos: dict,
+    user,
+    chat=None,
+    message=None,
+) -> bool:
+    grupo_id = chat.id if (chat and chat.type in ("group", "supergroup")) else datos.get("group_id")
+    if not grupo_id:
+        return False
+
+    # Si la propietaria del grupo envía un mensaje como administradora anónima
+    if message and message.sender_chat and message.sender_chat.id == grupo_id:
+        creadora_id = await obtener_id_creadora_grupo(context, grupo_id)
+        if creadora_id and datos.get("owner_id") != creadora_id:
+            datos["owner_id"] = creadora_id
+            guardar_datos(datos)
+        return True
+
+    if not user:
+        return False
+
+    # Verificación directa en Telegram del rango "creator" (Propietaria del grupo)
+    try:
+        miembro = await context.bot.get_chat_member(grupo_id, user.id)
+        if miembro.status == "creator":
+            if datos.get("owner_id") != user.id:
+                datos["owner_id"] = user.id
+                guardar_datos(datos)
+            return True
+        return False
+    except Exception as e:
+        logging.warning(f"Error verificando propietaria del grupo: {e}")
+        return datos.get("owner_id") is not None and user.id == datos.get("owner_id")
 
 
 def cargar_fuente(tamano: int):
@@ -214,50 +261,55 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
     user = update.effective_user
     chat = update.effective_chat
+    msg = update.effective_message
 
-    # Bloqueo estricto: solo la propietaria del grupo puede reclamar y usar el bot
-    if datos.get("owner_id") is None:
-        if chat.type in ("group", "supergroup"):
-            miembro = await context.bot.get_chat_member(chat.id, user.id)
-            if miembro.status != "creator":
-                return
-        datos["owner_id"] = user.id
-        guardar_datos(datos)
-
-    if not es_propietaria(user.id, datos):
-        return
-
-    if chat.type in ("group", "supergroup"):
-        miembro = await context.bot.get_chat_member(chat.id, user.id)
-        if miembro.status != "creator":
-            return
-        datos["group_id"] = chat.id
-        datos["group_title"] = chat.title or "Grupo Principal"
-        guardar_datos(datos)
-        try:
-            await update.message.delete()
-        except Exception:
-            pass
-        estado_txt = "ACTIVADA 🔴" if datos.get("alarma_encendida", True) else "DESACTIVADA ⚫"
-        await context.bot.send_message(
-            chat_id=user.id,
-            text=(
-                f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
-                f"• Grupo vinculado: <b>{html.escape(datos['group_title'])}</b>\n"
-                f"• Estado de la alarma: <b>{estado_txt}</b>\n\n"
-                f"Control exclusivo de la propietaria:"
-            ),
-            reply_markup=panel_propietaria(datos),
+    # Si aún no hay grupo vinculado y alguien escribe /start en privado, no se asigna propietario
+    if chat.type == "private" and not datos.get("group_id"):
+        await msg.reply_text(
+            "🛡️ <b>Sistema de Alarma</b>\n\n"
+            "Para activar el control, la <b>propietaria del grupo</b> debe añadir este bot como administrador en el grupo y escribir <code>/start</code> dentro de él.",
             parse_mode="HTML",
         )
         return
 
+    if not await es_propietaria_grupo(context, datos, user, chat=chat, message=msg):
+        return
+
+    if chat.type in ("group", "supergroup"):
+        creadora_id = await obtener_id_creadora_grupo(context, chat.id)
+        datos["group_id"] = chat.id
+        datos["group_title"] = chat.title or "Grupo Principal"
+        if creadora_id:
+            datos["owner_id"] = creadora_id
+        guardar_datos(datos)
+
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+        destino_privado = datos.get("owner_id") or (user.id if user else None)
+        if destino_privado:
+            estado_txt = "ACTIVADA 🔴" if datos.get("alarma_encendida", True) else "DESACTIVADA ⚫"
+            await context.bot.send_message(
+                chat_id=destino_privado,
+                text=(
+                    f"🛡️ <b>Panel de Control — Propietaria del Grupo</b>\n\n"
+                    f"• Grupo vinculado: <b>{html.escape(datos['group_title'])}</b>\n"
+                    f"• Estado de la alarma: <b>{estado_txt}</b>\n\n"
+                    f"Control exclusivo de la propietaria:"
+                ),
+                reply_markup=panel_propietaria(datos),
+                parse_mode="HTML",
+            )
+        return
+
     estado_txt = "ACTIVADA 🔴" if datos.get("alarma_encendida", True) else "DESACTIVADA ⚫"
-    await update.message.reply_text(
-        f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
+    await msg.reply_text(
+        f"🛡️ <b>Panel de Control — Propietaria del Grupo</b>\n\n"
         f"• Grupo vinculado: <b>{html.escape(datos.get('group_title', 'Sin vincular'))}</b>\n"
         f"• Estado de la alarma: <b>{estado_txt}</b>\n\n"
-        f"<i>Comandos disponibles: /encender, /apagar, /setrules, /rules, /permiso, /quitarpermiso</i>",
+        f"<i>Comandos: /encender, /apagar, /setrules, /rules, /permiso, /quitarpermiso</i>",
         reply_markup=panel_propietaria(datos),
         parse_mode="HTML",
     )
@@ -267,8 +319,9 @@ async def cmd_encender(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
     user = update.effective_user
     chat = update.effective_chat
+    msg = update.effective_message
 
-    if not es_propietaria(user.id, datos):
+    if not await es_propietaria_grupo(context, datos, user, chat=chat, message=msg):
         return
 
     datos["alarma_encendida"] = True
@@ -276,7 +329,7 @@ async def cmd_encender(update: Update, context: ContextTypes.DEFAULT_TYPE):
         datos["group_id"] = chat.id
         datos["group_title"] = chat.title or datos.get("group_title", "Grupo Principal")
         try:
-            await update.message.delete()
+            await msg.delete()
         except Exception:
             pass
     guardar_datos(datos)
@@ -288,22 +341,23 @@ async def cmd_encender(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
     if chat.type == "private" and datos.get("group_id"):
-        await update.message.reply_text("🔴 Alarma encendida correctamente en el grupo.")
+        await msg.reply_text("🔴 Alarma encendida correctamente en el grupo.")
 
 
 async def cmd_apagar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
     user = update.effective_user
     chat = update.effective_chat
+    msg = update.effective_message
 
-    if not es_propietaria(user.id, datos):
+    if not await es_propietaria_grupo(context, datos, user, chat=chat, message=msg):
         return
 
     datos["alarma_encendida"] = False
     if chat.type in ("group", "supergroup"):
         datos["group_id"] = chat.id
         try:
-            await update.message.delete()
+            await msg.delete()
         except Exception:
             pass
     guardar_datos(datos)
@@ -311,11 +365,11 @@ async def cmd_apagar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     destino = datos.get("group_id") or chat.id
     await context.bot.send_message(
         chat_id=destino,
-        text="⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas por infracción han quedado desactivadas por orden de la dirección.",
+        text="⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas por infracción han quedado desactivadas por orden de la propietaria.",
         parse_mode="HTML",
     )
     if chat.type == "private" and datos.get("group_id"):
-        await update.message.reply_text("⚫ Alarma apagada correctamente en el grupo.")
+        await msg.reply_text("⚫ Alarma apagada correctamente en el grupo.")
 
 
 async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -324,26 +378,27 @@ async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto = datos.get("rules_text") or ""
 
     if foto:
-        await update.message.reply_photo(
+        await update.effective_message.reply_photo(
             photo=foto,
             caption=texto if texto else None,
             parse_mode="HTML" if texto else None,
         )
     elif texto:
-        await update.message.reply_text(texto, parse_mode="HTML")
+        await update.effective_message.reply_text(texto, parse_mode="HTML")
     else:
-        await update.message.reply_text("📋 La normativa aún no ha sido establecida por la dirección.")
+        await update.effective_message.reply_text("📋 La normativa aún no ha sido establecida por la propietaria.")
 
 
 async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
     user = update.effective_user
-    msg = update.message
+    chat = update.effective_chat
+    msg = update.effective_message
 
-    if not es_propietaria(user.id, datos):
+    if not await es_propietaria_grupo(context, datos, user, chat=chat, message=msg):
         return
 
-    # Caso 1: La propietaria envía una foto con el comando /setrules en el pie de foto
+    # Caso 1: Envía una foto con /setrules en el pie de foto
     if msg.photo:
         raw = msg.caption or ""
         texto_limpio = re.sub(r"^/setrules(@\w+)?\s*", "", raw, flags=re.IGNORECASE).strip()
@@ -354,7 +409,7 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("✅ Normativa actualizada con foto. Usa /rules para comprobarla.")
         return
 
-    # Caso 2: La propietaria responde a un mensaje con foto o texto usando /setrules
+    # Caso 2: Responde a una foto o mensaje de texto con /setrules
     if msg.reply_to_message:
         rep = msg.reply_to_message
         extra = " ".join(context.args).strip() if context.args else ""
@@ -383,7 +438,7 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("✅ Normativa de texto guardada. Usa /rules para comprobarla.")
         return
 
-    # Caso 4: Solo escribió /setrules -> activa modo espera para su siguiente mensaje
+    # Caso 4: Solo escribió /setrules -> espera su siguiente mensaje con texto o foto
     datos["esperando_rules"] = True
     guardar_datos(datos)
     await msg.reply_text(
@@ -394,11 +449,11 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_permiso(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    msg = update.message
-    if not es_propietaria(update.effective_user.id, datos):
+    msg = update.effective_message
+    if not await es_propietaria_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=msg):
         return
 
-    if not msg.reply_to_message:
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
         await msg.reply_text("Responde al mensaje del participante con /permiso para autorizarle hablar por privado sin que salte la alarma.")
         return
 
@@ -412,11 +467,11 @@ async def cmd_permiso(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_quitarpermiso(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    msg = update.message
-    if not es_propietaria(update.effective_user.id, datos):
+    msg = update.effective_message
+    if not await es_propietaria_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=msg):
         return
 
-    if not msg.reply_to_message:
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
         await msg.reply_text("Responde al mensaje del participante con /quitarpermiso para retirar su autorización.")
         return
 
@@ -432,8 +487,8 @@ async def botones_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     datos = cargar_datos()
 
-    if not es_propietaria(query.from_user.id, datos):
-        await query.answer("Acceso denegado. Solo la propietaria controla este sistema.", show_alert=True)
+    if not await es_propietaria_grupo(context, datos, query.from_user, chat=query.message.chat):
+        await query.answer("Acceso denegado. Solo la propietaria del grupo controla este sistema.", show_alert=True)
         return
 
     data = query.data
@@ -448,11 +503,11 @@ async def botones_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             aviso = (
                 "🔴 <b>SISTEMA DE ALARMA ACTIVADO</b>\n\nLa vigilancia de normativa y detección de infracciones está operativa."
                 if datos["alarma_encendida"]
-                else "⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas han quedado desactivadas por orden de la dirección."
+                else "⚫ <b>SISTEMA DE ALARMA DESACTIVADO</b>\n\nLas alertas automáticas han quedado desactivadas por orden de la propietaria."
             )
             await context.bot.send_message(chat_id=grupo, text=aviso, parse_mode="HTML")
         await query.edit_message_text(
-            f"🛡️ <b>Panel de Control — Dirección</b>\n\n"
+            f"🛡️ <b>Panel de Control — Propietaria del Grupo</b>\n\n"
             f"• Grupo vinculado: <b>{html.escape(datos.get('group_title', 'Sin vincular'))}</b>\n"
             f"• Estado de la alarma: <b>{estado_txt}</b>",
             reply_markup=panel_propietaria(datos),
@@ -501,11 +556,15 @@ def contiene_contenido_prohibido(texto: str) -> str:
 
 
 async def procesar_mensaje_grupo(message, context: ContextTypes.DEFAULT_TYPE, datos: dict):
-    if not message or not message.from_user or message.from_user.is_bot:
+    if not message:
         return
 
     user = message.from_user
-    if es_propietaria(user.id, datos):
+    if user and user.is_bot and not message.sender_chat:
+        return
+
+    # La propietaria del grupo (normal o anónima) queda exenta de bloqueos
+    if await es_propietaria_grupo(context, datos, user, chat=message.chat, message=message):
         return
 
     contenido = f"{message.text or ''} {message.caption or ''}".strip()
@@ -535,26 +594,27 @@ async def procesar_mensaje_grupo(message, context: ContextTypes.DEFAULT_TYPE, da
     if not datos.get("alarma_encendida", True):
         return
 
-    if user.id in datos.get("permisos_privado", []):
+    if user and user.id in datos.get("permisos_privado", []):
         return
 
     if REGEX_PRIVADO_SIN_PERMISO.search(contenido):
         ahora = time.time()
-        ultimo = datos.get("cooldowns", {}).get(str(user.id), 0)
+        uid_key = str(user.id) if user else "anon"
+        ultimo = datos.get("cooldowns", {}).get(uid_key, 0)
         if ahora - ultimo < 30:
             return
-        datos.setdefault("cooldowns", {})[str(user.id)] = ahora
+        datos.setdefault("cooldowns", {})[uid_key] = ahora
         datos["group_id"] = message.chat.id
         await disparar_alarma(context, datos, "privado", message.chat.id)
 
-        # Enviar prueba privada exclusiva a la propietaria
-        owner_id = datos.get("owner_id")
-        if owner_id:
+        # Enviar prueba privada exclusiva a la propietaria del grupo
+        creadora_id = await obtener_id_creadora_grupo(context, message.chat.id) or datos.get("owner_id")
+        if creadora_id and user:
             alias = f"@{user.username}" if user.username else f"ID: {user.id}"
             await context.bot.send_message(
-                chat_id=owner_id,
+                chat_id=creadora_id,
                 text=(
-                    f"🔎 <b>Reporte de Infracción (Solo Dirección)</b>\n\n"
+                    f"🔎 <b>Reporte de Infracción (Solo Propietaria del Grupo)</b>\n\n"
                     f"• Participante: <b>{html.escape(user.first_name)}</b> ({html.escape(alias)})\n"
                     f"• Motivo: Intento de comunicación privada sin permiso\n"
                     f"• Mensaje detectado: <i>«{html.escape(contenido[:300])}»</i>"
@@ -569,25 +629,26 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
 
-    if not msg or not user:
+    if not msg:
         return
 
-    # Si la propietaria estaba configurando /rules en privado
-    if chat.type == "private" and es_propietaria(user.id, datos) and datos.get("esperando_rules"):
-        if msg.photo:
-            datos["rules_photo"] = msg.photo[-1].file_id
-            datos["rules_text"] = msg.caption or ""
-            datos["esperando_rules"] = False
-            guardar_datos(datos)
-            await msg.reply_text("✅ Normativa actualizada con foto. Ya puedes probar /rules en el grupo.")
-            return
-        elif msg.text and not msg.text.startswith("/"):
-            datos["rules_photo"] = None
-            datos["rules_text"] = msg.text
-            datos["esperando_rules"] = False
-            guardar_datos(datos)
-            await msg.reply_text("✅ Normativa actualizada con texto. Ya puedes probar /rules en el grupo.")
-            return
+    # Configuración de /rules en privado por la propietaria del grupo
+    if chat.type == "private" and datos.get("esperando_rules"):
+        if await es_propietaria_grupo(context, datos, user, chat=chat):
+            if msg.photo:
+                datos["rules_photo"] = msg.photo[-1].file_id
+                datos["rules_text"] = msg.caption or ""
+                datos["esperando_rules"] = False
+                guardar_datos(datos)
+                await msg.reply_text("✅ Normativa actualizada con foto. Ya puedes probar /rules en el grupo.")
+                return
+            elif msg.text and not msg.text.startswith("/"):
+                datos["rules_photo"] = None
+                datos["rules_text"] = msg.text
+                datos["esperando_rules"] = False
+                guardar_datos(datos)
+                await msg.reply_text("✅ Normativa actualizada con texto. Ya puedes probar /rules en el grupo.")
+                return
 
     if chat.type in ("group", "supergroup"):
         await procesar_mensaje_grupo(msg, context, datos)
